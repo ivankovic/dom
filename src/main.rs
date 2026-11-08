@@ -222,7 +222,7 @@ const CLUSTER_PEER_LOST_AFTER_FAILURES: u32 = 3;
 const CLUSTER_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> std::process::ExitCode {
     // Before anything else that might have something to say. The TUI takes the
     // terminal a few lines below, after which nothing printed is visible, so a
     // failure to open the log is reported here or not at all.
@@ -232,16 +232,21 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Every way out is logged, because the log is the only record a service has:
-    // an `Err` returned from `main` is printed to stderr, which under `dtach`
-    // and systemd nobody sees. See `shutdown`.
+    // stderr, under `dtach` and systemd, is a terminal nobody sees — and by now
+    // possibly one that no longer exists. An `Err` returned from `main` is
+    // printed there with `eprintln!`, which panics when the write fails, so the
+    // error is written with a plain `write!` whose failure is ignored instead.
+    // See `shutdown`, and `tui::run` for the same trap in the terminal restore.
     match run().await {
         Ok(reason) => {
             log::info!("shutting down: {reason}");
-            Ok(())
+            std::process::ExitCode::SUCCESS
         }
         Err(e) => {
             log::error!("exiting on error: {e:#}");
-            Err(e)
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Error: {e:#}");
+            std::process::ExitCode::FAILURE
         }
     }
 }

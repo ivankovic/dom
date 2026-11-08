@@ -494,11 +494,27 @@ pub async fn run(
         Ok(t) => t,
         Err(e) => return Ok(Interface::Unavailable(e.to_string())),
     };
+    // Ahead of the hook `try_init` just installed — see `logging::log_panics`
+    // for why the order decides whether a panic is logged at all.
+    crate::logging::log_panics();
     let result = match crate::shutdown::Signals::new() {
         Ok(mut signals) => event_loop(&mut terminal, &state, &pool, &rescan, &mut signals).await,
         Err(e) => Err(e.into()),
     };
-    ratatui::restore();
+    // `try_restore`, not `restore`. Under systemd the terminal is `dtach`'s, and
+    // `systemctl stop` signals `dtach` too, so by now it may be gone. `restore`
+    // reports that with an `eprintln!` to the dead terminal, which panics; with
+    // release builds aborting on panic, that was the end of the process, before
+    // `main` could log why it stopped or close the pool. A terminal that cannot
+    // be restored is nobody's problem once Dom is exiting, so it is logged.
+    if let Err(e) = ratatui::try_restore() {
+        log::warn!("could not restore the terminal on the way out: {e}");
+        // Not dropped, for the same reason: `Terminal`'s `Drop` shows the
+        // cursor and reports failing to with an `eprintln!` too. It owns
+        // nothing but a handle to this process's stdout, so there is nothing to
+        // leak, and the terminal it would be tidying no longer exists.
+        std::mem::forget(terminal);
+    }
     result.map(Interface::Closed)
 }
 

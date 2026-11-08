@@ -40,6 +40,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Log file, beside `db.sqlite` in the working directory — the same place the
 /// rest of Dom's state lives, so there is one directory to look in.
@@ -111,20 +112,36 @@ fn init_at(path: &Path) -> Result<PathBuf, String> {
 /// the same in `dom.log`: the lines simply stopped. The hook runs before the
 /// abort, and the log writes straight to an unbuffered file, so the line lands.
 ///
-/// Chains to the previous hook rather than replacing it. `ratatui::try_init`
-/// installs its own later, which restores the terminal and then calls this one.
-fn log_panics() {
+/// Chains to the previous hook rather than replacing it, and is installed
+/// twice: once here, so a headless run is covered, and again by `tui::run`
+/// straight after `ratatui::try_init`, whose own hook would otherwise run first.
+/// That order matters. ratatui's hook restores the terminal, and restoring a
+/// terminal that has gone — `dtach` killed in the same `systemctl stop` — fails,
+/// is reported with an `eprintln!` to that same dead terminal, and `eprintln!`
+/// panics when it cannot write. A panic inside a panic hook aborts on the spot,
+/// so a hook placed after ratatui's never ran: two service stops on 2026-11-08
+/// dumped core without a line in the log. Running first, this one has already
+/// written its line by then. [`PANIC_LOGGED`] keeps the inner copy from writing
+/// the same panic twice when nothing goes wrong in between.
+pub fn log_panics() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
-        let message = info.to_string().replace('\n', " ");
-        log::error!(
-            "panic in thread {}: {message}",
-            thread.name().unwrap_or("<unnamed>")
-        );
+        if !PANIC_LOGGED.swap(true, Ordering::SeqCst) {
+            let thread = std::thread::current();
+            let message = info.to_string().replace('\n', " ");
+            log::error!(
+                "panic in thread {}: {message}",
+                thread.name().unwrap_or("<unnamed>")
+            );
+        }
         previous(info);
     }));
 }
+
+/// Set by the first panic hook to log a panic. Release builds abort on the first
+/// panic, so there is only ever one to log; in a test build, where panics unwind,
+/// later panics go to the default hook alone.
+static PANIC_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Moves an oversized log aside so the new run starts fresh.
 ///

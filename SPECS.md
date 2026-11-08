@@ -2236,3 +2236,29 @@ The column is always `'2s'` in `Energy` and `EnergyStorage`. Dropping it would s
 `VACUUM` with Dom stopped to come out ahead of `ALTER TABLE … DROP COLUMN`'s fragmentation, and
 touches ~15 queries. All of that is for clarity alone, and a comment at the `CREATE TABLE` buys
 the clarity. Revisit only if the table is being rebuilt for some other reason.
+
+## Nothing on the way out may print to the terminal (2026-11-08)
+
+The stop logging above shipped in `e0cbda0` and then failed in production. Two of the first three
+service stops on core dumped core with SIGABRT and logged nothing. The cause is that
+`systemctl stop` signals the whole cgroup, so `dtach` dies alongside Dom and can take the
+pseudo-terminal with it before Dom has finished. Three things then write to that dead terminal
+with `eprintln!`, which panics when it cannot write, and a release build aborts on the first
+panic:
+
+- `ratatui::restore()` reports a failed restore with `eprintln!`. `tui::run` now uses
+  `try_restore()` and logs the failure.
+- `Terminal`'s `Drop` reports failing to show the cursor the same way. When the restore has
+  failed, `tui::run` now `mem::forget`s the terminal, since it owns only a stdout handle.
+- An `Err` returned from `main` is printed by std with `eprintln!`. `main` now returns an
+  `ExitCode` and writes the error with an ignored `writeln!`.
+
+ratatui's panic hook also calls `restore()`, so any panic with a dead terminal became a panic
+inside the panic hook, which aborts before any later hook runs. `logging::log_panics` is now
+installed a second time, after `ratatui::try_init`, so it runs first and logs the panic. An
+`AtomicBool` keeps the inner copy from logging the same panic twice.
+
+Reproduced on core with a scratch Dom under real `dtach`: SIGKILL `dtach`, then SIGTERM Dom.
+Before the fix, three runs out of three dumped core with nothing logged. After it, every run logs
+`shutting down: SIGHUP` and exits. A simultaneous SIGTERM to both, as systemd sends, logs
+`shutting down: SIGTERM`.
