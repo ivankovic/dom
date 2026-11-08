@@ -2133,3 +2133,57 @@ addresses, but on a flat segment carved into `/24`-shaped groups by convention r
 netmask, `172.16.<group>.0` and `172.16.<group>.255` are usable host addresses. A device at one of
 those is missed. Not worth two more dead ARP resolutions per subnet per sweep to cover an address
 nobody assigns by hand.
+
+## Every stop leaves a line in the log (2026-11-08)
+
+### Problem
+
+Dom ran on core from 2026-10-04 until 2026-10-21 09:27, then logged nothing until it was next
+started on 10-27. The heat pump went six days unswitched. Why it stopped cannot be recovered: the
+host's journal begins on 10-23. The real defect is that `dom.log` could not have told us either.
+Its last line was an ordinary rollup, and nothing distinguished "stopped" from "still going".
+
+There were three ways for the process to end without a word:
+
+- **Signals.** Only headless mode listened for `SIGTERM`. The interface listened for `SIGINT`
+  alone, and under systemd the interface is what runs, because `dtach` gives Dom a terminal. So
+  `systemctl stop`, a reboot or a closed terminal took the default action: immediate death, with
+  no log line, no terminal restore and no clean close of the pool. The 2026-11-01 shutdown shows
+  it. The journal has the stop, while `dom.log` has nothing.
+- **Panics.** Release builds are `panic = "abort"`, so a panic in any task is the end of the
+  process, and the default hook reports it on stderr. That is behind the TUI, or into `dtach`,
+  where nothing keeps it.
+- **Errors out of `main`.** These went to stderr the same way.
+
+### Decision
+
+- `shutdown::Signals` registers `SIGINT`, `SIGTERM` and `SIGHUP` once. The interface's event loop
+  and headless mode both wait on it. `tui::event_loop` returns a `shutdown::Reason`, which also
+  covers the user quitting and the input stream ending. `Interface::Closed` carries that reason,
+  and `main` logs `shutting down: <reason>`, then closes the pool so SQLite checkpoints the WAL.
+- `logging` installs a panic hook that writes the panic, with its thread and location, to
+  `dom.log` before chaining to the previous hook. The log is an unbuffered file, so the line lands
+  before the abort. ratatui's own hook, installed later, restores the terminal and then calls this
+  one.
+- `main` is now a thin wrapper around `run()` and logs `exiting on error: …` for an `Err`.
+
+`SIGHUP` is included because a Dom started by hand in a terminal that then closes should stop the
+same way. `dtach` holds the pty itself, so detaching from it sends nothing.
+
+### Not changed here: the unit's `status=1/FAILURE`
+
+systemd reports every stop of `dom.service` as a failure with status 1. That status belongs to
+`dtach`, the unit's main process, not to Dom. As far as can be told without its source, `dtach`
+exits 1 both on `SIGTERM` and whenever its child exits, so the status says nothing about how Dom
+ended. The unit ships from the local Gentoo overlay, not from this repository. If the label is
+worth silencing there, `SuccessExitStatus=1` is the honest fix. Dom's own reason is now in
+`dom.log`.
+
+### Slow-statement warnings at a threshold that means something
+
+sqlx warns about any statement over one second. The week of 2026-11-01 produced 156 warnings, and
+almost every one was routine: the 15-minute rollup's `INSERT INTO EnergyMinute` at 1.1–1.2 s, or
+the daily calibration read at 2–6 s. The only real lock waits, at 5–14 s, all fell within about 15
+seconds of a start, when the catch-up rollup and every poll loop's first write arrive together.
+None reached `MAX_WRITE_WAIT`, and no write failed. `SLOW_STATEMENT_WARN` sets the threshold to
+five seconds, so those waits still show and the routine second does not.

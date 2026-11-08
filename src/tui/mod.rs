@@ -29,8 +29,11 @@
 //! headless Raspberry Pi — the normal way to run this — collected nothing at all.
 //!
 //! `event_loop` then selects over three things: a 100 ms redraw tick, the
-//! crossterm event stream, and whatever the key press asked for. Drawing is
-//! `render`'s job and nothing in this module does any of it.
+//! crossterm event stream, and the signals that ask Dom to stop
+//! (`shutdown::Signals`). It returns *why* it stopped, which `main` logs —
+//! under systemd this loop is what receives `SIGTERM`, so it is the one place a
+//! service stop can be recorded. Drawing is `render`'s job and nothing in this
+//! module does any of it.
 //!
 //! # Deciding is separated from doing
 //!
@@ -469,8 +472,8 @@ async fn set_keba_mode(
 /// headless machine has no terminal to draw on and every reason to keep
 /// collecting. See `run`.
 pub enum Interface {
-    /// The TUI ran and the user asked to quit.
-    Closed,
+    /// The TUI ran and has stopped, for this reason.
+    Closed(crate::shutdown::Reason),
     /// There was no terminal to attach to.
     Unavailable(String),
 }
@@ -491,9 +494,12 @@ pub async fn run(
         Ok(t) => t,
         Err(e) => return Ok(Interface::Unavailable(e.to_string())),
     };
-    let result = event_loop(&mut terminal, &state, &pool, &rescan).await;
+    let result = match crate::shutdown::Signals::new() {
+        Ok(mut signals) => event_loop(&mut terminal, &state, &pool, &rescan, &mut signals).await,
+        Err(e) => Err(e.into()),
+    };
     ratatui::restore();
-    result.map(|()| Interface::Closed)
+    result.map(Interface::Closed)
 }
 
 async fn event_loop(
@@ -501,7 +507,10 @@ async fn event_loop(
     state: &SharedState,
     pool: &SqlitePool,
     rescan: &Arc<Notify>,
-) -> anyhow::Result<()> {
+    signals: &mut crate::shutdown::Signals,
+) -> anyhow::Result<crate::shutdown::Reason> {
+    use crate::shutdown::Reason;
+
     let mut events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
 
@@ -512,7 +521,11 @@ async fn event_loop(
                 terminal.draw(|f| render(f, &app))?;
             }
             maybe = events.next() => {
-                let Some(Ok(event)) = maybe else { break };
+                let event = match maybe {
+                    Some(Ok(event)) => event,
+                    Some(Err(e)) => return Ok(Reason::InputClosed(e.to_string())),
+                    None => return Ok(Reason::InputClosed("end of input".into())),
+                };
 
                 // Extract async actions under a read lock, then drop before awaiting.
                 // Priority: timer_dialog_save > rename_save > relay/auto/delete (mutually exclusive).
@@ -764,7 +777,7 @@ async fn event_loop(
                     } = apply_key(&mut state.write().unwrap(), &event, open_dialog_ip);
 
                     if quit {
-                        break;
+                        return Ok(Reason::Quit);
                     }
                     if rescan_now {
                         rescan.notify_waiters();
@@ -780,11 +793,9 @@ async fn event_loop(
                     }
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
+            reason = signals.recv() => return Ok(reason),
         }
     }
-
-    Ok(())
 }
 
 /// What a key press asks the event loop to do beyond mutating `App`.

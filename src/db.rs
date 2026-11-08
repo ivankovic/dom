@@ -81,7 +81,7 @@
 //! Deletes are batched for the same reason everything else here is bounded: one
 //! statement that holds the write lock for a long time is nine poll loops
 //! queueing behind it.
-use sqlx::{Row, SqlitePool, sqlite::SqliteConnectOptions};
+use sqlx::{ConnectOptions, Row, SqlitePool, sqlite::SqliteConnectOptions};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -93,6 +93,19 @@ use std::str::FromStr;
 /// application and right for this one: there is no user waiting on any of these
 /// writes, and the alternative to waiting is throwing the sample away.
 const MAX_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a statement may take before it is logged as slow.
+///
+/// sqlx's default is one second, and on this workload that is a warning about
+/// nothing: the 15-minute rollup's `INSERT INTO EnergyMinute` routinely takes
+/// 1.1–1.2 s on the production Pi, so the default fired about 150 times a week
+/// (2026-11-01 → 11-08) for ordinary operation and buried anything real. What
+/// *is* worth seeing — writers queuing behind a lock for most of
+/// `MAX_WRITE_WAIT` — sat at 5–14 s that week, all within a few seconds of a
+/// start, when the catch-up rollup and every poll loop's first write land
+/// together. Five seconds, a sixth of the write wait, keeps those and drops the
+/// rollup's routine second.
+const SLOW_STATEMENT_WARN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a task waits for a *connection from the pool*, as opposed to for the
 /// write lock once it has one.
@@ -171,7 +184,8 @@ async fn connect(uri: &str) -> anyhow::Result<SqlitePool> {
         // (see `MAX_WRITE_WAIT`'s callers). Waiting is strictly better than
         // losing the sample, and nothing here is interactive: the TUI never
         // writes on the draw path.
-        .busy_timeout(MAX_WRITE_WAIT);
+        .busy_timeout(MAX_WRITE_WAIT)
+        .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_WARN);
     let pool = if uri.contains(":memory:") {
         sqlx::pool::PoolOptions::new()
             .max_connections(1)

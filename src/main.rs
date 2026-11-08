@@ -231,6 +231,23 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => eprintln!("warning: continuing without a log file — {e}"),
     }
 
+    // Every way out is logged, because the log is the only record a service has:
+    // an `Err` returned from `main` is printed to stderr, which under `dtach`
+    // and systemd nobody sees. See `shutdown`.
+    match run().await {
+        Ok(reason) => {
+            log::info!("shutting down: {reason}");
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("exiting on error: {e:#}");
+            Err(e)
+        }
+    }
+}
+
+/// Everything `main` does once the log is open, returning why it stopped.
+async fn run() -> anyhow::Result<dom::shutdown::Reason> {
     let pool = db::init("sqlite://db.sqlite").await?;
 
     // Asked for by hand, and reported here rather than only to the log: it holds
@@ -349,8 +366,8 @@ async fn main() -> anyhow::Result<()> {
         rescan_notify.clone(),
     ));
 
-    match tui::run(state, pool, rescan_notify).await? {
-        tui::Interface::Closed => Ok(()),
+    let reason = match tui::run(state, pool.clone(), rescan_notify).await? {
+        tui::Interface::Closed(reason) => reason,
         tui::Interface::Unavailable(why) => {
             // Headless: keep doing the work, with no interface to show it in.
             // The background tasks are already running and are what actually
@@ -360,9 +377,16 @@ async fn main() -> anyhow::Result<()> {
                 "No terminal available ({why}) — running headless. Watch {}.",
                 logging::LOG_FILE
             );
-            run_headless().await
+            run_headless().await?
         }
-    }
+    };
+
+    // Lets SQLite checkpoint the WAL and drop its `-shm` cleanly rather than
+    // leave both for the next start to recover. The background tasks are still
+    // running; one that loses its connection here fails one write, which is
+    // what being stopped mid-write costs anyway.
+    pool.close().await;
+    Ok(reason)
 }
 
 /// Background task: prunes the 2s measurement series and old network status
@@ -430,15 +454,10 @@ async fn chart_refresh_task(state: SharedState, pool: SqlitePool) {
 ///
 /// Everything Dom does is already running in background tasks by the time this
 /// is reached; this only keeps the process alive and gives it somewhere to stop.
-/// Ctrl-C and `SIGTERM` are both honoured, the latter because that is what a
-/// service manager sends.
-async fn run_headless() -> anyhow::Result<()> {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => log::info!("interrupted; shutting down"),
-        _ = term.recv() => log::info!("SIGTERM; shutting down"),
-    }
-    Ok(())
+/// `SIGINT`, `SIGTERM` and `SIGHUP` are all honoured — the same set the
+/// interface listens for, see `shutdown::Signals`.
+async fn run_headless() -> anyhow::Result<dom::shutdown::Reason> {
+    Ok(dom::shutdown::Signals::new()?.recv().await)
 }
 
 // ── Outdoor temperature ───────────────────────────────────────────────────────

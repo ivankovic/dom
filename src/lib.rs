@@ -58,6 +58,7 @@ pub mod energy;
 pub mod fingerprint;
 pub mod logging;
 pub mod online;
+pub mod shutdown;
 pub mod solar;
 pub mod stats;
 pub mod tui;

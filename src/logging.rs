@@ -93,12 +93,37 @@ fn init_at(path: &Path) -> Result<PathBuf, String> {
         .try_init()
         .map_err(|e| format!("a logger was already installed: {e}"))?;
 
+    log_panics();
+
     log::info!(
         "dom {} starting; logging to {}",
         env!("CARGO_PKG_VERSION"),
         path.display()
     );
     Ok(path.to_path_buf())
+}
+
+/// Sends every panic to the log as well as wherever it was already going.
+///
+/// Release builds are `panic = "abort"`, so a panic in any task ends the whole
+/// process, and the default hook reports it on stderr — behind the TUI, or into
+/// `dtach`, where nothing keeps it. Without this a crash and a clean stop looked
+/// the same in `dom.log`: the lines simply stopped. The hook runs before the
+/// abort, and the log writes straight to an unbuffered file, so the line lands.
+///
+/// Chains to the previous hook rather than replacing it. `ratatui::try_init`
+/// installs its own later, which restores the terminal and then calls this one.
+fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let message = info.to_string().replace('\n', " ");
+        log::error!(
+            "panic in thread {}: {message}",
+            thread.name().unwrap_or("<unnamed>")
+        );
+        previous(info);
+    }));
 }
 
 /// Moves an oversized log aside so the new run starts fresh.
