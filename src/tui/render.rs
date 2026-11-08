@@ -1258,9 +1258,9 @@ fn render_statusbar(f: &mut Frame, area: Rect, app: &App) {
     // exactly what makes it worth interrupting for — and the status bar is the
     // only line on screen in all six views. See `App::write_error`.
     let line = match &app.write_error {
-        Some(e) => Line::from(vec![
+        Some(run) => Line::from(vec![
             Span::from(format!("  {now}  ·  ")),
-            Span::from(format!("not recording measurements — {e}")).style(
+            Span::from(write_failure_text(run, chrono::Local::now())).style(
                 Style::default()
                     .fg(theme.status_lost)
                     .add_modifier(Modifier::BOLD),
@@ -1276,6 +1276,28 @@ fn render_statusbar(f: &mut Frame, area: Rect, app: &App) {
         ),
         area,
     );
+}
+
+/// The status bar's wording for a run of failed writes.
+///
+/// The count and the start of the run come first, because they are what says
+/// whether this is a hiccup or an outage; the message follows and is the part a
+/// narrow terminal cuts. The start reads as a clock time today and as a date
+/// before that — "since 14:02" about last Tuesday would be wrong by days.
+fn write_failure_text(
+    run: &crate::app::WriteFailure,
+    now: chrono::DateTime<chrono::Local>,
+) -> String {
+    let since = if run.since.date_naive() == now.date_naive() {
+        run.since.format("%H:%M").to_string()
+    } else {
+        run.since.format("%Y-%m-%d %H:%M").to_string()
+    };
+    let writes = if run.failures == 1 { "write" } else { "writes" };
+    format!(
+        "not recording measurements — {} failed {writes} since {since}: {}",
+        run.failures, run.message
+    )
 }
 
 fn render_device_list(f: &mut Frame, area: Rect, app: &App) {
@@ -1483,7 +1505,9 @@ fn switch_reading_lines(lines: &mut Vec<Line>, r: &SwitchReading, app: &App, ip:
                 // Every kind but Winter has an off leg.
                 let off = plan.off_at.map(local).unwrap_or_default();
                 match plan.kind {
-                    EcoPlanKind::Scored { predicted_grid_wh } => format!(
+                    EcoPlanKind::Scored {
+                        predicted_grid_wh, ..
+                    } => format!(
                         "  Eco      today {on}\u{2013}{off}, ~{:.1} kWh from grid",
                         predicted_grid_wh / 1000.0
                     ),
@@ -2405,7 +2429,7 @@ mod tests {
         // while nothing is reaching the database. The status bar is the only
         // line present in all six views, so that is where it has to go.
         let mut app = App {
-            write_error: Some("sonnen 172.16.0.5: database is locked".to_string()),
+            write_error: Some(failure("sonnen 172.16.0.5: database is locked", 1)),
             ..Default::default()
         };
 
@@ -2434,12 +2458,46 @@ mod tests {
         // appending would push the warning off the end of a terminal that is
         // not especially narrow — which is the same as not showing it.
         let app = App {
-            write_error: Some("keba 172.16.0.9: disk I/O error".to_string()),
+            write_error: Some(failure("keba 172.16.0.9: disk I/O error", 1)),
             ..Default::default()
         };
         let bar = draw(&app, 100, 6).lines().next().unwrap().to_string();
         assert!(bar.contains("not recording measurements"), "{bar}");
         assert!(!bar.contains("[q] quit"), "{bar}");
+    }
+
+    fn failure(message: &str, failures: u32) -> crate::app::WriteFailure {
+        crate::app::WriteFailure {
+            message: message.to_string(),
+            failures,
+            since: chrono::Local::now(),
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_failures_reads_differently_from_one_hiccup() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 11, 8, 15, 0, 0)
+            .unwrap();
+        let mut run = failure("sonnen 172.16.0.5: database is locked", 1);
+        run.since = chrono::Local
+            .with_ymd_and_hms(2026, 11, 8, 14, 2, 0)
+            .unwrap();
+        assert_eq!(
+            write_failure_text(&run, now),
+            "not recording measurements — 1 failed write since 14:02: \
+             sonnen 172.16.0.5: database is locked"
+        );
+        run.failures = 1742;
+        run.since = chrono::Local
+            .with_ymd_and_hms(2026, 11, 3, 9, 30, 0)
+            .unwrap();
+        assert_eq!(
+            write_failure_text(&run, now),
+            "not recording measurements — 1742 failed writes since 2026-11-03 09:30: \
+             sonnen 172.16.0.5: database is locked"
+        );
     }
 
     /// A bucket whose imported energy all reached the house, which is every day

@@ -1581,6 +1581,7 @@ async fn compute_eco_plan(
         .iter()
         .filter_map(|day| production_curve(&forecast, calibration.k, *day))
         .collect();
+    let mut week_solar_share = None;
     if week_w.len() >= ECO_WINTER_MIN_DAYS {
         let solar_share = devices::mystrom_switch::solar_share(
             duration_steps,
@@ -1591,6 +1592,7 @@ async fn compute_eco_plan(
         if solar_share < devices::mystrom_switch::ECO_WINTER_SOLAR_SHARE {
             return Some(winter_plan(now, solar_share));
         }
+        week_solar_share = Some(solar_share);
     }
 
     let (start, predicted_grid_wh) = devices::mystrom_switch::choose_window(
@@ -1606,7 +1608,10 @@ async fn compute_eco_plan(
         date: today,
         on_at,
         off_at: Some(off_at),
-        kind: app::EcoPlanKind::Scored { predicted_grid_wh },
+        kind: app::EcoPlanKind::Scored {
+            predicted_grid_wh,
+            week_solar_share,
+        },
         on_fired: false,
         off_fired: false,
     })
@@ -1859,6 +1864,14 @@ async fn eco_job(state: SharedState, pool: SqlitePool) {
                     Some(plan) => Some(plan),
                     None => timer_fallback_plan(&on_hhmm, &off_hhmm, today),
                 };
+                match &plan {
+                    Some(plan) => {
+                        log::info!("eco {ip} plan for {}: {}", plan.date, plan.describe())
+                    }
+                    None => log::warn!(
+                        "eco {ip}: no plan for {today}, its timer pair {on_hhmm}/{off_hhmm} cannot be placed on that day"
+                    ),
+                }
                 let mut app = state.write().unwrap();
                 match plan {
                     Some(plan) => {

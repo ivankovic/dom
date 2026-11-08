@@ -3,9 +3,10 @@
 Findings from the repository-wide code health passes. The other findings from those passes
 have since been fixed; see SPECS.md for the decisions taken.
 
-As of 2026-09-12, two things here are genuinely open: how much detail a write failure should
-show ("one write failure looks like all of them"), and whether to drop the now-vestigial
-`resolution` column. Everything else below is marked fixed and kept rather than deleted,
+As of 2026-11-08 nothing here is open. The last two were settled that day: a write failure now
+shows how many writes have failed and since when, and the vestigial `resolution` column is kept
+and documented rather than dropped (see SPECS.md, "Every stop leaves a line in the log" and the
+sections after it). Everything below is marked fixed and kept rather than deleted,
 because in each case the *original reasoning was wrong* in a way worth recording — a finding
 removed without its correction is a finding that gets re-filed.
 
@@ -31,21 +32,6 @@ the 2026-08-23 pass recorded that sweep as finding "nothing" for `significant_dr
 it now reports twenty, plus two `significant_drop_in_scrutinee` at `keba.rs`. None of them is
 a lock held across an `await` — that remains true — but the claim as written is no longer
 accurate about the lint.
-
-## One write failure looks like all of them
-
-`App::write_error` now says that recording a measurement failed, and the status bar shows it.
-What it cannot say is *how much* has failed: it holds the most recent message, so one
-transient `SQLITE_BUSY` on one device and a disk that has been refusing every write for an
-hour read identically, and the field clears as soon as any loop's next write succeeds.
-
-That was the right first move — the failure was invisible, and now it is not — but "one
-device hiccuped" and "nothing has been recorded since Tuesday" are different situations and
-the user cannot currently tell them apart. A count of consecutive failures, or the instant of
-the last successful write, would separate them. Left open because which of those to show is a
-judgement about the interface, not about the mechanism.
-
-
 
 # From the pass of 2026-08-23
 
@@ -74,27 +60,6 @@ was grepped and checked against the code. That caught one outright error: the Mi
 first described `decide_poll_outcome` as handling counter resets, which it does not — it
 decides which of the two fetches is allowed to fail the poll. What the docs state has been
 verified; what they *omit* about those four files is not evidence of absence.
-
-## `Energy.resolution` is still vestigial, and the column is now the whole of it
-
-Every row in `Energy` has `resolution = '2s'`, and the coarser tiers live in their own tables —
-for the reasons recorded in SPECS.md. The column and its
-`CHECK (resolution IN ('2s','1min','10min'))` remain, and every query still filters on it. The
-same is true of `EnergyStorage`.
-
-**The index half of this was fixed on 2026-09-12 and the space claim below it was wrong;** see
-SPECS.md, "the `Energy` index was fragmentation, not the columns in it". Both
-`resolution`-leading indexes are now rebuilt without the column by
-`db::repack_series_indexes`, behind `DOM_MIGRATE_ENERGY`.
-
-What is left is only the column, and only as a readability problem: the table reads as though
-it holds multiple resolutions when it does not. Measured, removing it is worth ~3 MB of a
-124 MB database and *costs* space the way SQLite implements it — `ALTER TABLE ... DROP COLUMN`
-rewrites rows in place and fragments the table, 48 MB to 53, so the drop has to be followed by
-a `VACUUM` to come out ahead of where it started. Left open because the honest justification is
-now clarity rather than space, which makes it a judgement about how much a misleading schema is
-worth, and because it is the one change here that requires editing every query that names the
-column (~15 sites) and so cannot be made optional.
 
 ## The `Energy` index is larger than the table
 

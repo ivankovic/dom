@@ -327,6 +327,33 @@ fn is_moved_recheck_tick(failures: u32) -> bool {
     since_lost % MOVED_RECHECK_EVERY_FAILURES == 0
 }
 
+/// Whether this failed poll is worth a line in the log, and which line.
+///
+/// A failing device used to be recorded only in `App` — `conn_status` and
+/// `last_error` — and so only visible while someone looked at the right view.
+/// The router's lease poll failed on every attempt from 2026-08-23 to at least
+/// 2026-11-08 ("not allowed": its account lacked a RouterOS policy) without a
+/// single line in `dom.log`.
+///
+/// One line when the device is first declared Lost, and one more each time the
+/// error *changes* while it stays Lost — never one per failed poll, which for a
+/// two-second device would be the log. `previous_error` is what `last_error`
+/// held before this poll.
+fn lost_log_line(
+    ip: IpAddr,
+    failures: u32,
+    previous_error: Option<&str>,
+    error: &str,
+) -> Option<String> {
+    if failures == LOST_AFTER_FAILURES + 1 {
+        Some(format!("{ip}: lost after {failures} failed polls: {error}"))
+    } else if failures > LOST_AFTER_FAILURES + 1 && previous_error != Some(error) {
+        Some(format!("{ip}: still lost, now failing with: {error}"))
+    } else {
+        None
+    }
+}
+
 pub async fn handle_poll_failure(
     pool: &SqlitePool,
     state: &SharedState,
@@ -355,6 +382,10 @@ pub async fn handle_poll_failure(
         ConnStatus::Lost
     };
     let mut app = state.write().unwrap();
+    let previous = app.last_error.get(&ip).map(String::as_str);
+    if let Some(line) = lost_log_line(ip, failures, previous, &error) {
+        log::warn!("{line}");
+    }
     app.conn_status.insert(ip, status);
     app.last_error.insert(ip, error);
     false
@@ -475,7 +506,21 @@ impl PollTicker {
 /// distinguish them.
 pub fn note_write_failure(state: &SharedState, what: &str, error: &anyhow::Error) {
     log::warn!("{what}: recording this poll failed: {error:#}");
-    state.write().unwrap().write_error = Some(format!("{what}: {error:#}"));
+    let message = format!("{what}: {error:#}");
+    let mut app = state.write().unwrap();
+    match &mut app.write_error {
+        Some(run) => {
+            run.failures += 1;
+            run.message = message;
+        }
+        None => {
+            app.write_error = Some(crate::app::WriteFailure {
+                message,
+                failures: 1,
+                since: chrono::Local::now(),
+            })
+        }
+    }
 }
 
 /// Clears a recorded write failure, once any loop's write succeeds again.
@@ -484,8 +529,17 @@ pub fn note_write_failure(state: &SharedState, what: &str, error: &anyhow::Error
 /// that there is nothing to clear, and this runs once per poll per device —
 /// every two seconds, for every device in the house.
 pub fn note_write_ok(state: &SharedState) {
-    if state.read().unwrap().write_error.is_some() {
-        state.write().unwrap().write_error = None;
+    if state.read().unwrap().write_error.is_none() {
+        return;
+    }
+    // Taken again rather than upgraded: another loop may have cleared it in
+    // between, and then there is nothing to report.
+    if let Some(run) = state.write().unwrap().write_error.take() {
+        log::info!(
+            "recording again after {} failed write(s) since {}",
+            run.failures,
+            run.since.format("%Y-%m-%d %H:%M:%S")
+        );
     }
 }
 
@@ -813,6 +867,62 @@ async fn ping_once(client: Arc<Client>, ip: IpAddr) -> Option<Device> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_failures_accumulate_into_one_run_until_a_write_succeeds() {
+        let state = crate::app::new_shared();
+        let busy = anyhow::anyhow!("database is locked");
+        note_write_failure(&state, "sonnen 172.16.0.5", &busy);
+        let since = state.read().unwrap().write_error.as_ref().unwrap().since;
+        note_write_failure(
+            &state,
+            "keba 172.16.0.9",
+            &anyhow::anyhow!("disk I/O error"),
+        );
+        {
+            let app = state.read().unwrap();
+            let run = app.write_error.as_ref().unwrap();
+            assert_eq!(run.failures, 2);
+            // The run keeps its start; the message is the latest.
+            assert_eq!(run.since, since);
+            assert_eq!(run.message, "keba 172.16.0.9: disk I/O error");
+        }
+        note_write_ok(&state);
+        assert!(state.read().unwrap().write_error.is_none());
+        // A new run starts from one.
+        note_write_failure(&state, "sonnen 172.16.0.5", &busy);
+        assert_eq!(
+            state.read().unwrap().write_error.as_ref().unwrap().failures,
+            1
+        );
+    }
+
+    #[test]
+    fn a_device_is_logged_once_when_lost_and_again_only_when_its_error_changes() {
+        let ip: IpAddr = "172.16.0.1".parse().unwrap();
+        let lost = LOST_AFTER_FAILURES + 1;
+        // Still Connecting: nothing, however the error reads.
+        assert_eq!(lost_log_line(ip, 1, None, "refused"), None);
+        assert_eq!(
+            lost_log_line(ip, LOST_AFTER_FAILURES, Some("refused"), "refused"),
+            None
+        );
+        // The tick it goes Lost.
+        assert_eq!(
+            lost_log_line(ip, lost, Some("refused"), "refused").as_deref(),
+            Some("172.16.0.1: lost after 4 failed polls: refused")
+        );
+        // Same error afterwards: silent.
+        assert_eq!(
+            lost_log_line(ip, lost + 7, Some("refused"), "refused"),
+            None
+        );
+        // A different one: said once.
+        assert_eq!(
+            lost_log_line(ip, lost + 8, Some("refused"), "not allowed").as_deref(),
+            Some("172.16.0.1: still lost, now failing with: not allowed")
+        );
+    }
 
     const ARP_TABLE: &str = "IP address       HW type     Flags       HW address            Mask     Device\n\
 172.16.20.1      0x1         0x2         aa:bb:cc:dd:ee:01     *        eth0\n\

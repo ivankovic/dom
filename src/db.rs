@@ -435,6 +435,12 @@ async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    // `resolution` in this table and in `EnergyStorage` is always '2s'. The
+    // coarser tiers have their own tables (`EnergyMinute`, `EnergyDaily`), and
+    // the CHECK's other values are history, not a second use. Kept rather than
+    // dropped (decided 2026-11-08, see SPECS.md): dropping it saves ~3 MB, needs
+    // a VACUUM with Dom stopped to come out ahead, and touches ~15 queries, all
+    // for a column that is only misleading, which is what this comment fixes.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS Energy (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,

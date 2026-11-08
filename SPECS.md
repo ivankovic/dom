@@ -2187,3 +2187,52 @@ the daily calibration read at 2–6 s. The only real lock waits, at 5–14 s, al
 seconds of a start, when the catch-up rollup and every poll loop's first write arrive together.
 None reached `MAX_WRITE_WAIT`, and no write failed. `SLOW_STATEMENT_WARN` sets the threshold to
 five seconds, so those waits still show and the routine second does not.
+
+## Saying in the log what was only in memory (2026-11-08)
+
+Three facts that answered real questions this week were held only in `App`. You could see them
+in the right view while Dom was running, and nowhere afterwards.
+
+### Eco logs each day's plan
+
+`eco_job` logs one line per switch per day when it makes the plan, using `EcoPlan::describe`:
+
+    eco 172.16.20.7 plan for 2026-11-08: window 08:45–17:45, predicted grid 0.31 kWh, week solar share 0.254
+    eco 172.16.20.7 plan for 2026-11-09: winter, on all day from 00:00, week solar share 0.100
+
+The plan is never persisted, and the forecast it was made from is overwritten as newer forecasts
+arrive. So "why did the heat pump switch off?" used to need the planner replayed by hand against
+a copy of the database, and even then the answer was approximate. `EcoPlanKind::Scored` now
+carries `week_solar_share`, the same figure winter mode carries. It is the number that says how
+close a day came to being winter: 2026-11-01 cleared the 0.25 line at 0.254. It is `None` when
+the forecast reached too few days to judge the week.
+
+### A device going Lost is logged
+
+`handle_poll_failure` recorded `ConnStatus::Lost` and `last_error` and wrote nothing to the log.
+`lost_log_line` now decides on one warning when a device is first declared Lost, and one more each
+time its error changes while it stays Lost, never one per poll.
+
+This is what had kept the MikroTik lease feed's failure undiagnosed since 2026-08-23 (see "The
+sweep covers every subnet…"). Checked by hand on 2026-11-08, the router serves REST over plain
+HTTP only, accepts the stored credentials, and refuses the lease path with `500 std failure: not
+allowed (9)`. That is a RouterOS permission error: the account's group lacks a policy the REST
+read needs. Dom is behaving correctly, and the fix belongs on the router. The router also has no
+pinned certificate because it does not serve `www-ssl`, so the credential crosses the LAN in
+cleartext, which the Network view already warns about.
+
+### A run of write failures shows how long it has lasted
+
+`App::write_error` is now an `Option<WriteFailure>`: the latest message, the number of failed
+writes in the run, and when the run began. The status bar reads "not recording measurements — 1742
+failed writes since 2026-11-03 09:30: …", where before it showed only the last message, so one
+`SQLITE_BUSY` and an hour of refused writes looked the same. `since` is the run's first failure
+rather than the last success, because recording successes would take a write lock on every poll
+of every device. Recovery logs one line with the count and the start of the run.
+
+### `Energy.resolution` stays
+
+The column is always `'2s'` in `Energy` and `EnergyStorage`. Dropping it would save ~3 MB, needs a
+`VACUUM` with Dom stopped to come out ahead of `ALTER TABLE … DROP COLUMN`'s fragmentation, and
+touches ~15 queries. All of that is for clarity alone, and a comment at the `CREATE TABLE` buys
+the clarity. Revisit only if the table is being rebuilt for some other reason.

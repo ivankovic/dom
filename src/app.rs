@@ -121,7 +121,15 @@ pub struct EcoPlan {
 pub enum EcoPlanKind {
     /// A window Eco scored against the forecast, with its predicted grid
     /// import in Wh — shown so the plan reads as more than a guess.
-    Scored { predicted_grid_wh: f64 },
+    ///
+    /// `week_solar_share` is the same figure `Winter` carries, for the week
+    /// that was judged *not* to be winter — the number that says how close the
+    /// call was. `None` when the forecast reached too few days for the week to
+    /// be judged at all (see `main::ECO_WINTER_MIN_DAYS`).
+    Scored {
+        predicted_grid_wh: f64,
+        week_solar_share: Option<f64>,
+    },
     /// A day Eco could not score, placed at the device's own configured timer
     /// clock times instead. It predicts nothing, so there is no figure to show
     /// — see `main::compute_eco_plan` for what makes a day unscoreable.
@@ -131,6 +139,42 @@ pub enum EcoPlanKind {
     /// `solar_share` is the share of the week's run solar was forecast to
     /// cover, 0..=1.
     Winter { solar_share: f64 },
+}
+
+impl EcoPlan {
+    /// One line saying what the day's plan is and why, for the log.
+    ///
+    /// Logged once per switch per day when the plan is made, because the plan
+    /// itself is never persisted: without this, "why did the heat pump switch
+    /// off?" could only be answered by re-running the planner by hand against
+    /// a copy of the database, with a forecast that has since been overwritten.
+    pub fn describe(&self) -> String {
+        let local = |t: DateTime<Utc>| t.with_timezone(&chrono::Local).format("%H:%M").to_string();
+        let window = || {
+            let off = self.off_at.map(local).unwrap_or_default();
+            format!("{}\u{2013}{off}", local(self.on_at))
+        };
+        let share = |s: f64| format!("{:.3}", s);
+        match self.kind {
+            EcoPlanKind::Scored {
+                predicted_grid_wh,
+                week_solar_share,
+            } => format!(
+                "window {}, predicted grid {:.2} kWh, week solar share {}",
+                window(),
+                predicted_grid_wh / 1000.0,
+                week_solar_share.map_or_else(|| "not judged".to_string(), share)
+            ),
+            EcoPlanKind::TimerFallback => {
+                format!("timer fallback {}, not enough data to score", window())
+            }
+            EcoPlanKind::Winter { solar_share } => format!(
+                "winter, on all day from {}, week solar share {}",
+                local(self.on_at),
+                share(solar_share)
+            ),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -386,6 +430,22 @@ pub struct InternetTrafficChartData {
     pub tx_kbps: Vec<(f64, f64)>,
 }
 
+/// A run of failed writes: what the latest said, how many there have been, and
+/// since when.
+///
+/// The latest message alone could not tell one transient `SQLITE_BUSY` from a
+/// disk that has refused every write for an hour — they read identically. The
+/// count and the start of the run separate them. `since` is the first failure
+/// of the run rather than the last success, because recording successes would
+/// put a write lock on every poll of every device; the two are the same instant
+/// to within one poll interval.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteFailure {
+    pub message: String,
+    pub failures: u32,
+    pub since: DateTime<chrono::Local>,
+}
+
 #[derive(Default)]
 pub struct App {
     pub scan: ScanPhase,
@@ -522,7 +582,7 @@ pub struct App {
     ///
     /// Set through `devices::note_write_failure` so every loop words it the
     /// same way. See `crate::logging` for why a log line alone is not enough.
-    pub write_error: Option<String>,
+    pub write_error: Option<WriteFailure>,
     /// Which colour palette to draw with. Auto-detected from the terminal at
     /// startup unless the user has stored an explicit choice, and toggled with
     /// 't' — see `tui::theme`. Stored as the mode rather than a built `Theme`
@@ -721,6 +781,72 @@ mod tests {
             name,
             label: label.map(String::from),
         }
+    }
+
+    // ── EcoPlan::describe ──────────────────────────────────────────────────
+
+    /// A plan at local clock times, so the expected strings do not depend on
+    /// the zone the suite runs in.
+    fn plan(on: (u32, u32), off: Option<(u32, u32)>, kind: EcoPlanKind) -> EcoPlan {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).unwrap();
+        let at = |(h, m): (u32, u32)| {
+            date.and_hms_opt(h, m, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        EcoPlan {
+            date,
+            on_at: at(on),
+            off_at: off.map(at),
+            kind,
+            on_fired: false,
+            off_fired: false,
+        }
+    }
+
+    #[test]
+    fn a_scored_plan_says_its_window_cost_and_how_close_winter_was() {
+        let p = plan(
+            (8, 45),
+            Some((17, 45)),
+            EcoPlanKind::Scored {
+                predicted_grid_wh: 310.0,
+                week_solar_share: Some(0.2543),
+            },
+        );
+        assert_eq!(
+            p.describe(),
+            "window 08:45\u{2013}17:45, predicted grid 0.31 kWh, week solar share 0.254"
+        );
+    }
+
+    #[test]
+    fn a_scored_plan_without_a_judged_week_says_so() {
+        let p = plan(
+            (9, 0),
+            Some((18, 0)),
+            EcoPlanKind::Scored {
+                predicted_grid_wh: 1800.0,
+                week_solar_share: None,
+            },
+        );
+        assert!(p.describe().ends_with("week solar share not judged"));
+    }
+
+    #[test]
+    fn winter_and_fallback_plans_name_themselves() {
+        let winter = plan((0, 0), None, EcoPlanKind::Winter { solar_share: 0.1 });
+        assert_eq!(
+            winter.describe(),
+            "winter, on all day from 00:00, week solar share 0.100"
+        );
+        let fallback = plan((9, 0), Some((18, 0)), EcoPlanKind::TimerFallback);
+        assert_eq!(
+            fallback.describe(),
+            "timer fallback 09:00\u{2013}18:00, not enough data to score"
+        );
     }
 
     // ── status_transition ──────────────────────────────────────────────────
