@@ -430,11 +430,13 @@ fn bar_segment(width: usize) -> String {
 ///
 /// Today these are myStrom switches reporting their own case temperature rather
 /// than a room reading — the view says so, because presenting an appliance's
-/// internal temperature as ambient would be misleading.
+/// internal temperature as ambient would be misleading. A switch without a
+/// thermometer (a Tuya one) is not a sensor and is left out.
 pub(super) fn temperature_sensors(app: &App) -> Vec<(IpAddr, String, &SwitchReading)> {
     let mut out: Vec<(IpAddr, String, &SwitchReading)> = app
         .switch_readings
         .iter()
+        .filter(|(_, r)| r.temperature_c.is_some())
         .map(|(ip, r)| {
             let name = app
                 .devices
@@ -787,7 +789,8 @@ fn render_environment_sensors(
             };
             Line::from(vec![
                 Span::from(format!("{marker}{name:<24}")).style(style),
-                Span::from(format!("{:6.1} °C  ", r.temperature_c))
+                // `temperature_sensors` holds only switches that have one.
+                Span::from(format!("{:6.1} °C  ", r.temperature_c.unwrap_or_default()))
                     .style(Style::default().fg(theme.battery_discharge)),
                 Span::from(range).style(Style::default().fg(theme.inactive)),
                 Span::from(format!("  {age:>9}")).style(Style::default().fg(theme.inactive)),
@@ -1228,7 +1231,7 @@ fn render_statusbar(f: &mut Frame, area: Rect, app: &App) {
     } else if app.focus == Focus::Detail {
         let is_switch = app
             .selected_device()
-            .map(|d| d.name == Some(crate::devices::mystrom_switch::NAME))
+            .map(|d| crate::devices::is_switch(d.name))
             .unwrap_or(false);
         if is_switch {
             if let Some(dev) = app.selected_device() {
@@ -1426,7 +1429,7 @@ fn render_detail(f: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::from(""));
     }
 
-    if dev.name == Some(devices::mystrom_switch::NAME) {
+    if devices::is_switch(dev.name) {
         let dev_ip = dev.ip;
         match app.switch_readings.get(&dev_ip) {
             Some(r) => switch_reading_lines(&mut lines, r, app, dev_ip),
@@ -1557,8 +1560,15 @@ fn switch_reading_lines(lines: &mut Vec<Line>, r: &SwitchReading, app: &App, ip:
 
     lines.extend([
         Line::from(""),
-        Line::from(format!("  Power    {:>7.1} W", r.power_w)),
-        Line::from(format!("  Temp     {:>7.1} °C", r.temperature_c)),
+        Line::from(match r.power_w {
+            Some(w) => format!("  Power    {w:>7.1} W"),
+            None => "  Power          — not metered".to_string(),
+        }),
+    ]);
+    if let Some(c) = r.temperature_c {
+        lines.push(Line::from(format!("  Temp     {c:>7.1} °C")));
+    }
+    lines.extend([
         Line::from(""),
         Line::from(format!("  Updated  {}", r.updated_at.format("%H:%M:%S"))),
     ]);
@@ -1801,12 +1811,11 @@ fn render_per_device_power(f: &mut Frame, area: Rect, app: &App) {
                 )
             } else if let Some(r) = app.switch_readings.get(&dev.ip) {
                 let relay = if r.relay_on { "● ON" } else { "○ OFF" };
-                format!(
-                    "  {}   power {:>5.2}kW  {}",
-                    dev.display_name(),
-                    r.power_w / 1000.0,
-                    relay,
-                )
+                let power = match r.power_w {
+                    Some(w) => format!("{:>5.2}kW", w / 1000.0),
+                    None => "    —  ".to_string(),
+                };
+                format!("  {}   power {power}  {relay}", dev.display_name())
             } else if let Some(r) = app.keba_readings.get(&dev.ip) {
                 format!(
                     "  {}   power {:>5.2}kW  {}",
@@ -2571,9 +2580,9 @@ mod tests {
             app.switch_readings.insert(
                 addr,
                 SwitchReading {
-                    power_w: 10.0,
+                    power_w: Some(10.0),
                     relay_on: true,
-                    temperature_c: t,
+                    temperature_c: Some(t),
                     updated_at: chrono::Utc::now(),
                 },
             );
@@ -3066,9 +3075,9 @@ mod tests {
         app.switch_readings.insert(
             switch_ip,
             SwitchReading {
-                power_w: 100.0,
+                power_w: Some(100.0),
                 relay_on: true,
-                temperature_c: 20.0,
+                temperature_c: Some(20.0),
                 updated_at: chrono::Utc::now(),
             },
         );

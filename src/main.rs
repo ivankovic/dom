@@ -326,7 +326,7 @@ async fn run() -> anyhow::Result<dom::shutdown::Reason> {
     tokio::spawn(statistics_task(state.clone(), pool.clone()));
 
     // Background: fires scheduled switch timers every 30s.
-    tokio::spawn(timer_job(state.clone()));
+    tokio::spawn(timer_job(state.clone(), pool.clone()));
 
     // Background: computes and fires each Eco-mode switch's daily on/off plan.
     tokio::spawn(eco_job(state.clone(), pool.clone()));
@@ -843,6 +843,10 @@ async fn discovery_task(state: SharedState, pool: SqlitePool, rescan: Arc<Notify
         // Persist newly discovered devices and start poll loops. Each device is
         // classified once, by `devices::detect_type`, so the type stored here is
         // necessarily the same one shown in the UI below.
+        //
+        // The Tuya keys file is read once per cycle, here, so a key added or
+        // changed by re-pairing is picked up within one discovery interval.
+        let tuya_keys = devices::tuya_switch::load_keys_file();
         for fp in &fps {
             let Some(device_type) = devices::detect_type(fp) else {
                 continue;
@@ -880,6 +884,26 @@ async fn discovery_task(state: SharedState, pool: SqlitePool, rescan: Arc<Notify
                     let _ = devices::keba::save_device(&pool, fp.ip, name, fingerprint.as_deref())
                         .await;
                     maybe_spawn_keba_poll_loop(fp.ip, &pool, &state).await;
+                }
+                devices::DeviceType::TuyaSwitch => {
+                    let _ = devices::tuya_switch::save_device(
+                        &pool,
+                        fp.ip,
+                        name,
+                        fingerprint.as_deref(),
+                    )
+                    .await;
+                    if let Err(e) = devices::tuya_switch::apply_keys(
+                        &pool,
+                        fp.ip,
+                        fingerprint.as_deref(),
+                        &tuya_keys,
+                    )
+                    .await
+                    {
+                        log::warn!("{}: could not store its Tuya key: {e:#}", fp.ip);
+                    }
+                    maybe_spawn_tuya_poll_loop(fp.ip, &pool, &state).await;
                 }
             }
         }
@@ -1173,6 +1197,18 @@ async fn bootstrap_known_devices(state: &SharedState, pool: &SqlitePool) {
             maybe_spawn_switch_poll_loop(d.ip, pool, state).await;
         }
     }
+    if let Ok(rows) = devices::tuya_switch::load_all(pool).await {
+        for d in &rows {
+            initial.push(known_device(
+                d.ip,
+                devices::tuya_switch::NAME,
+                d.label.clone(),
+            ));
+        }
+        for d in rows {
+            maybe_spawn_tuya_poll_loop(d.ip, pool, state).await;
+        }
+    }
     if let Ok(rows) = devices::mikrotik::load_all(pool).await {
         for d in &rows {
             initial.push(known_device(d.ip, devices::mikrotik::NAME, d.label.clone()));
@@ -1292,7 +1328,7 @@ fn record_failed_attempt(
 
 /// Background task: every 30 s, checks wall-clock time against scheduled switch timers and fires
 /// any that match the current HH:MM and haven't already fired today.
-async fn timer_job(state: SharedState) {
+async fn timer_job(state: SharedState, pool: SqlitePool) {
     let mut ticker = tokio::time::interval(Duration::from_secs(TIMER_TICK_SECS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1328,13 +1364,7 @@ async fn timer_job(state: SharedState) {
             let key = (timer_id, today.clone());
             // Marked done only once the switch confirms it. A device that was
             // briefly unreachable used to be recorded as fired and never retried.
-            match devices::mystrom_switch::set_relay(
-                ip,
-                devices::mystrom_switch::API_PORT,
-                relay_on,
-            )
-            .await
-            {
+            match devices::set_switch_relay(&pool, ip, relay_on).await {
                 Ok(()) => {
                     log::info!(
                         "timer {timer_id} switched {ip} {}",
@@ -1689,14 +1719,14 @@ fn timer_fallback_plan(
 /// rather than skipped, but one that is simply off at the wall does not get
 /// hammered for the rest of the day.
 async fn fire_eco_leg(
+    pool: &SqlitePool,
     state: &SharedState,
     ip: IpAddr,
     relay_on: bool,
     attempts: &mut HashMap<IpAddr, u32>,
 ) {
     let leg = if relay_on { "on" } else { "off" };
-    match devices::mystrom_switch::set_relay(ip, devices::mystrom_switch::API_PORT, relay_on).await
-    {
+    match devices::set_switch_relay(pool, ip, relay_on).await {
         Ok(()) => {
             log::info!("eco {ip} switched {leg}");
             attempts.remove(&ip);
@@ -1792,8 +1822,8 @@ fn winter_stop_is_due(plan: &app::EcoPlan, now: chrono::DateTime<Utc>) -> bool {
 /// Switches off a switch a winter plan left running, retrying across ticks as
 /// `fire_eco_leg` does and giving up after `TIMER_MAX_ATTEMPTS`. It has no plan
 /// leg to record against, so it is tracked in `winter_stops` instead.
-async fn stop_after_winter(ip: IpAddr, winter_stops: &mut HashMap<IpAddr, u32>) {
-    match devices::mystrom_switch::set_relay(ip, devices::mystrom_switch::API_PORT, false).await {
+async fn stop_after_winter(pool: &SqlitePool, ip: IpAddr, winter_stops: &mut HashMap<IpAddr, u32>) {
+    match devices::set_switch_relay(pool, ip, false).await {
         Ok(()) => {
             log::info!("eco {ip} switched off, winter mode over until its window");
             winter_stops.remove(&ip);
@@ -1836,12 +1866,22 @@ async fn eco_job(state: SharedState, pool: SqlitePool) {
             continue;
         }
 
-        let Ok(switches) = devices::mystrom_switch::load_all(&pool).await else {
+        // Every kind of switch, as (address, id) — Eco plans against the
+        // device's history, which is keyed by id.
+        let Ok(mystrom) = devices::mystrom_switch::load_all(&pool).await else {
             continue;
         };
+        let Ok(tuya) = devices::tuya_switch::load_all(&pool).await else {
+            continue;
+        };
+        let switches: Vec<(IpAddr, i64)> = mystrom
+            .iter()
+            .map(|d| (d.ip, d.id))
+            .chain(tuya.iter().map(|d| (d.ip, d.id)))
+            .collect();
 
         for (ip, on_hhmm, off_hhmm) in candidates {
-            let Some(device_id) = switches.iter().find(|d| d.ip == ip).map(|d| d.id) else {
+            let Some(device_id) = switches.iter().find(|d| d.0 == ip).map(|d| d.1) else {
                 continue;
             };
 
@@ -1898,18 +1938,18 @@ async fn eco_job(state: SharedState, pool: SqlitePool) {
 
             if winter_stops.contains_key(&ip) {
                 if winter_stop_is_due(&plan, now) {
-                    stop_after_winter(ip, &mut winter_stops).await;
+                    stop_after_winter(&pool, ip, &mut winter_stops).await;
                 } else {
                     winter_stops.remove(&ip);
                 }
             }
             if leg_is_due(plan.on_fired, plan.on_at, now, catchup) {
-                fire_eco_leg(&state, ip, true, &mut on_attempts).await;
+                fire_eco_leg(&pool, &state, ip, true, &mut on_attempts).await;
             }
             if let Some(off_at) = plan.off_at
                 && leg_is_due(plan.off_fired, off_at, now, catchup)
             {
-                fire_eco_leg(&state, ip, false, &mut off_attempts).await;
+                fire_eco_leg(&pool, &state, ip, false, &mut off_attempts).await;
             }
         }
     }
@@ -2471,6 +2511,33 @@ async fn maybe_spawn_switch_poll_loop(ip: IpAddr, pool: &SqlitePool, state: &Sha
     let state = state.clone();
     tokio::spawn(async move {
         devices::mystrom_switch::poll_loop(pool, device, state).await;
+    });
+}
+
+/// Spawns a Tuya switch poll loop for `ip` if one is not already running and
+/// its device ID and local key are known.
+///
+/// Without them every request would fail to decrypt, so — as for a Sonnen
+/// without an API key — nothing is polled until they arrive. They come from
+/// `devices::tuya_switch::KEYS_FILE`, applied by discovery just before this.
+async fn maybe_spawn_tuya_poll_loop(ip: IpAddr, pool: &SqlitePool, state: &SharedState) {
+    if already_polled(ip, state) {
+        return;
+    }
+    let Ok(configured) = devices::tuya_switch::load_all(pool).await else {
+        return;
+    };
+    let Some(device) = configured.into_iter().find(|d| d.ip == ip) else {
+        return;
+    };
+    if device.credentials.is_none() {
+        return;
+    }
+    mark_polled(ip, state);
+    let pool = pool.clone();
+    let state = state.clone();
+    tokio::spawn(async move {
+        devices::tuya_switch::poll_loop(pool, device, state).await;
     });
 }
 

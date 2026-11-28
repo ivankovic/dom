@@ -358,16 +358,10 @@ fn rename_device(pool: &SqlitePool, state: &SharedState, ip: IpAddr, label: Stri
 /// Reported the way `set_keba_mode` reports its own refusals, and for the same
 /// reason: a switch that is off at the wall answers nothing, and discarding
 /// that left the key press looking like it had simply done nothing.
-/// `mystrom_switch::set_relay` already reads the device's reply rather than
-/// trusting the write — see its doc — so there is an answer here worth showing.
-async fn toggle_relay(state: &SharedState, ip: IpAddr, currently_on: bool) {
-    match crate::devices::mystrom_switch::set_relay(
-        ip,
-        crate::devices::mystrom_switch::API_PORT,
-        !currently_on,
-    )
-    .await
-    {
+/// `devices::set_switch_relay` waits for the switch to confirm rather than
+/// trusting the write, so there is an answer here worth showing.
+async fn toggle_relay(pool: &SqlitePool, state: &SharedState, ip: IpAddr, currently_on: bool) {
+    match crate::devices::set_switch_relay(pool, ip, !currently_on).await {
         Ok(()) => {
             state.write().unwrap().last_error.remove(&ip);
         }
@@ -667,7 +661,7 @@ async fn event_loop(
                         {
                             if is_device_list_view(&app.view) && app.focus == Focus::Detail {
                                 if let Some(dev) = app.selected_device() {
-                                    if dev.name == Some(crate::devices::mystrom_switch::NAME) {
+                                    if crate::devices::is_switch(dev.name) {
                                         let slot = detail_slot(&app, dev.ip);
 
                                         let relay: Option<(IpAddr, bool)> =
@@ -773,7 +767,7 @@ async fn event_loop(
                 } else if let Some((ip, label)) = rename_save {
                     rename_device(pool, state, ip, label);
                 } else if let Some((ip, currently_on)) = relay_toggle {
-                    toggle_relay(state, ip, currently_on).await;
+                    toggle_relay(pool, state, ip, currently_on).await;
                 } else if let Some((ip, new_mode)) = auto_toggle {
                     set_auto_mode(pool, state, ip, new_mode).await;
                 } else if let Some((ip, timer_id)) = timer_delete {
@@ -1131,7 +1125,7 @@ fn apply_key(app: &mut App, event: &Event, open_dialog_ip: Option<IpAddr>) -> Ke
                 if let Some(ip) = app.selected_device().map(|d| d.ip)
                     && app
                         .selected_device()
-                        .map(|d| d.name == Some(crate::devices::mystrom_switch::NAME))
+                        .map(|d| crate::devices::is_switch(d.name))
                         .unwrap_or(false)
                 {
                     let max = max_detail_row(app, ip);
@@ -1389,9 +1383,9 @@ mod tests {
         app.switch_readings.insert(
             ips[2],
             crate::app::SwitchReading {
-                power_w: 12.0,
+                power_w: Some(12.0),
                 relay_on: true,
-                temperature_c: 24.0,
+                temperature_c: Some(24.0),
                 updated_at: now,
             },
         );

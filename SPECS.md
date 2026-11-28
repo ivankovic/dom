@@ -2262,3 +2262,68 @@ Reproduced on core with a scratch Dom under real `dtach`: SIGKILL `dtach`, then 
 Before the fix, three runs out of three dumped core with nothing logged. After it, every run logs
 `shutting down: SIGHUP` and exits. A simultaneous SIGTERM to both, as systemd sends, logs
 `shutting down: SIGTERM`.
+
+## Tuya WiFi switches, locally (2026-11-28)
+
+### Problem
+
+Three Hombli switches joined the network (172.16.255.12–14, MAC prefix `D8:1F:12`, Tuya Smart).
+Hombli is a Tuya OEM. The modules open TCP 6668 and nothing else, broadcast a UDP beacon to
+`255.255.255.255:6667` every five seconds, and answer frames with a CRC32 trailer — protocol 3.3.
+Every payload is AES-128-ECB under a per-device *local key* that only Tuya's cloud hands out, and
+every request names the device's *device ID*.
+
+### Decision: local protocol, keys imported from a file
+
+`devices::tuya_switch` speaks 3.3 directly; nothing goes through the cloud at run time. The two
+secrets arrive once, from `tuya-devices.json` beside `db.sqlite` — the `devices.json` that
+`tinytuya wizard` writes, unchanged — matched to a device by MAC (by address only for an entry
+without one). Discovery reads the file every cycle, so a re-paired device's new key is taken up
+within five minutes, and `apply_keys` writes only when something differs. The key goes in
+`Devices.api_key`, the device ID in a new `Devices.remote_id`.
+
+There is no TUI for entering them. A local key is sixteen arbitrary characters copied from a
+tool's output; a file the tool already wrote is the form least likely to be mistyped.
+
+Until both are known the device is listed but not polled, as a Sonnen without its API key is not.
+
+### A relay command is confirmed by the state it produces
+
+The device acknowledges a command with an empty frame, then pushes its state. `set_relay` waits
+for a state with DP 1 where it was asked to be, within five seconds. An acknowledgement alone is
+not success, for the reason `mystrom_switch::set_relay` gives: a timer is marked done on `Ok`.
+
+### "device22" firmware
+
+Some firmware answers a status query with `json obj data unvalid` and wants it sent as a control
+command naming the DPs. `fetch_report` falls back to that on that answer, on the same connection.
+
+### Power is optional, and so is temperature
+
+A Tuya plug that meters reports power on DP 19 in tenths of a watt; a plain switch has no such DP.
+`SwitchReading.power_w` and `temperature_c` became `Option`s, so a switch without a meter shows
+"not metered" rather than 0 W, and one without a thermometer is not listed as a temperature
+sensor. A switch without a meter writes no rows at all. The DP scales are Hombli's plugs'; the poll
+loop logs the full DP map once on start, which is how a different model would be noticed.
+
+### One relay entry point for every switch
+
+`devices::set_switch_relay` reads the device's type (and a Tuya switch's credentials) from its
+row and dispatches. The TUI toggle, `timer_job` and Eco call it, and `devices::is_switch` replaces
+the comparisons against `mystrom_switch::NAME` that decided where a relay, an auto-mode and timers
+are offered. Timers, auto-mode and Eco therefore work on a Tuya switch unchanged — Eco usefully
+only on one that meters, since it plans from the switch's own consumption history.
+
+### One connection at a time
+
+These modules accept very few connections, often one. Dom connects per operation and closes, and
+polls every five seconds rather than two, so a relay command usually finds the port free; when it
+does not, it fails and is retried like any other failure.
+
+### What this leaves
+
+- Only 3.3. A device on 3.4 or 3.5 (session-key negotiation, HMAC, then AES-GCM) is warned about
+  when its key is imported, and fails to poll.
+- The UDP beacon is not used. It would give the device ID and version without the cloud, but not
+  the key, which is the part that matters; and the development laptop's firewall drops it.
+- Detection is "6668 open, 80 closed". Nothing else on this network looks like that.
