@@ -23,7 +23,7 @@
 //! The hardware on the network, and what every kind of it has in common.
 //!
 //! Each submodule owns one kind of device — [`mystrom_switch`],
-//! [`sonnen_batterie`], [`keba`], [`mikrotik`], plus [`dom_local`] for the
+//! [`tuya_switch`], [`sonnen_batterie`], [`keba`], [`mikrotik`], plus [`dom_local`] for the
 //! machine Dom itself runs on. Reading one gives you roughly the shape of all of
 //! them:
 //!
@@ -73,6 +73,7 @@ pub mod mikrotik;
 pub mod mystrom_switch;
 pub mod sonnen_batterie;
 pub mod tls;
+pub mod tuya_switch;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -143,6 +144,7 @@ pub enum DeviceType {
     MystromSwitch,
     Mikrotik,
     Keba,
+    TuyaSwitch,
 }
 
 impl DeviceType {
@@ -156,6 +158,7 @@ impl DeviceType {
             DeviceType::MystromSwitch => mystrom_switch::NAME,
             DeviceType::Mikrotik => mikrotik::NAME,
             DeviceType::Keba => keba::NAME,
+            DeviceType::TuyaSwitch => tuya_switch::NAME,
         }
     }
 }
@@ -183,8 +186,54 @@ pub fn detect_type(fp: &crate::fingerprint::Fingerprint) -> Option<DeviceType> {
         Some(DeviceType::Mikrotik)
     } else if keba::detect(fp) {
         Some(DeviceType::Keba)
+    } else if tuya_switch::detect(fp) {
+        Some(DeviceType::TuyaSwitch)
     } else {
         None
+    }
+}
+
+/// Whether a device of this display name is a switch: a relay Dom can turn on
+/// and off, with the auto-mode and timers that go with one.
+///
+/// Every place that offers those used to compare against
+/// `mystrom_switch::NAME`, and a second kind of switch would have been a
+/// device with a relay and no way to work it.
+pub fn is_switch(name: Option<&str>) -> bool {
+    name == Some(mystrom_switch::NAME) || name == Some(tuya_switch::NAME)
+}
+
+/// The `Devices.type` values of every kind of switch, as an SQL list.
+pub const SWITCH_TYPES_SQL: &str = "('mystrom_switch', 'tuya_switch')";
+
+/// Switches the relay of whatever switch is at `ip`, confirmed by the switch.
+///
+/// One entry point for the TUI, `timer_job` and Eco, which each used to call
+/// `mystrom_switch::set_relay` directly. The type is read from the device's
+/// row rather than passed in, and so are a Tuya switch's credentials: both
+/// belong to the device, not to the caller.
+pub async fn set_switch_relay(pool: &SqlitePool, ip: IpAddr, on: bool) -> anyhow::Result<()> {
+    let row: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT type, remote_id, api_key FROM Devices WHERE ip = ?")
+            .bind(ip.to_string())
+            .fetch_optional(pool)
+            .await?;
+    match row {
+        Some((kind, _, _)) if kind == "mystrom_switch" => {
+            mystrom_switch::set_relay(ip, mystrom_switch::API_PORT, on).await
+        }
+        Some((kind, device_id, key)) if kind == tuya_switch::TYPE => {
+            let (Some(device_id), Some(key)) = (device_id, key) else {
+                anyhow::bail!(
+                    "no device ID and local key for this switch yet — see {}",
+                    tuya_switch::KEYS_FILE
+                );
+            };
+            let creds = tuya_switch::Credentials::new(&device_id, &key)?;
+            tuya_switch::set_relay(ip, tuya_switch::API_PORT, &creds, on).await
+        }
+        Some((kind, _, _)) => anyhow::bail!("{ip} is a {kind}, not a switch"),
+        None => anyhow::bail!("no device is known at {ip}"),
     }
 }
 
@@ -1108,6 +1157,10 @@ mod tests {
             detect_type(&fp(vec![80], vec![("/", "lwIP Wallbox")])),
             Some(DeviceType::Keba)
         );
+        assert_eq!(
+            detect_type(&fp(vec![6668], vec![])),
+            Some(DeviceType::TuyaSwitch)
+        );
     }
 
     #[test]
@@ -1146,6 +1199,7 @@ mod tests {
             DeviceType::MystromSwitch,
             DeviceType::Mikrotik,
             DeviceType::Keba,
+            DeviceType::TuyaSwitch,
         ];
         // Two types sharing a display name would be indistinguishable in the
         // device list.
@@ -1154,6 +1208,40 @@ mod tests {
                 assert_ne!(a.display_name(), b.display_name());
             }
         }
+    }
+
+    // ── set_switch_relay ──────────────────────────────────────────────────────
+
+    #[test]
+    fn both_kinds_of_switch_are_switches_and_nothing_else_is() {
+        assert!(is_switch(Some(mystrom_switch::NAME)));
+        assert!(is_switch(Some(tuya_switch::NAME)));
+        assert!(!is_switch(Some(keba::NAME)));
+        assert!(!is_switch(None));
+    }
+
+    #[tokio::test]
+    async fn a_relay_command_is_refused_before_the_network_when_it_cannot_work() {
+        let pool = crate::db::init("sqlite://:memory:").await.unwrap();
+        let tuya = IpAddr::V4(Ipv4Addr::new(172, 16, 255, 12));
+        let wallbox = IpAddr::V4(Ipv4Addr::new(172, 16, 20, 4));
+        tuya_switch::save_device(&pool, tuya, tuya_switch::NAME, None)
+            .await
+            .unwrap();
+        keba::save_device(&pool, wallbox, keba::NAME, None)
+            .await
+            .unwrap();
+
+        // A Tuya switch before its keys arrive says where they come from.
+        let err = set_switch_relay(&pool, tuya, true).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains(tuya_switch::KEYS_FILE),
+            "{err:#}"
+        );
+        // Something that is not a switch, and nothing at all, are refused too.
+        assert!(set_switch_relay(&pool, wallbox, true).await.is_err());
+        let nowhere = IpAddr::V4(Ipv4Addr::new(172, 16, 9, 9));
+        assert!(set_switch_relay(&pool, nowhere, true).await.is_err());
     }
 
     // ── PollTicker ────────────────────────────────────────────────────────────
@@ -1342,9 +1430,9 @@ mod tests {
             app.switch_readings.insert(
                 ip,
                 SwitchReading {
-                    power_w: 1.0,
+                    power_w: Some(1.0),
                     relay_on: true,
-                    temperature_c: 20.0,
+                    temperature_c: Some(20.0),
                     updated_at: Utc::now(),
                 },
             );

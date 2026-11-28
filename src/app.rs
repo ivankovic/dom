@@ -723,9 +723,11 @@ impl ScannedDevice {
 
 #[derive(Clone)]
 pub struct SwitchReading {
-    pub power_w: f64,
+    /// `None` for a switch that does not meter: no reading, not zero watts.
+    pub power_w: Option<f64>,
     pub relay_on: bool,
-    pub temperature_c: f64,
+    /// The switch's own case temperature. Only a myStrom switch has one.
+    pub temperature_c: Option<f64>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -1011,9 +1013,9 @@ mod tests {
             app.switch_readings.insert(
                 at,
                 SwitchReading {
-                    power_w: 1.0,
+                    power_w: Some(1.0),
                     relay_on: true,
-                    temperature_c: 20.0,
+                    temperature_c: Some(20.0),
                     updated_at: now,
                 },
             );

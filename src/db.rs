@@ -254,6 +254,13 @@ async fn create_devices(pool: &SqlitePool) -> anyhow::Result<()> {
     let _ = sqlx::query("ALTER TABLE Devices ADD COLUMN tls_fingerprint TEXT")
         .execute(pool)
         .await;
+    // The device's identifier on its vendor's side — a Tuya device ID, which
+    // the device's local protocol names in every request. Paired with
+    // `api_key`, which holds that device's local key. See
+    // `devices::tuya_switch`.
+    let _ = sqlx::query("ALTER TABLE Devices ADD COLUMN remote_id TEXT")
+        .execute(pool)
+        .await;
 
     // NULLs are distinct in a SQLite unique index, so devices without a known
     // fingerprint yet (or types that don't support one) never collide here —
@@ -1852,6 +1859,7 @@ pub async fn query_device_energy_today(
          JOIN Devices d ON e.device_id = d.id
          WHERE (d.type = 'sonnen_eco8'    AND e.metric = 'pac')
             OR (d.type = 'mystrom_switch' AND e.metric = 'power')
+            OR (d.type = 'tuya_switch'    AND e.metric = 'power')
             OR (d.type = 'keba'           AND e.metric = 'power')
          GROUP BY e.device_id",
     )
@@ -2087,10 +2095,12 @@ pub async fn load_switch_configs(
     std::collections::HashMap<std::net::IpAddr, Vec<crate::app::SwitchTimer>>,
 )> {
     use sqlx::Row;
-    let device_rows =
-        sqlx::query("SELECT ip, auto_mode FROM Devices WHERE type = 'mystrom_switch'")
-            .fetch_all(pool)
-            .await?;
+    let device_rows = sqlx::query(&format!(
+        "SELECT ip, auto_mode FROM Devices WHERE type IN {}",
+        crate::devices::SWITCH_TYPES_SQL
+    ))
+    .fetch_all(pool)
+    .await?;
 
     let mut modes = std::collections::HashMap::new();
     for row in &device_rows {
@@ -2107,13 +2117,14 @@ pub async fn load_switch_configs(
         modes.insert(ip, mode);
     }
 
-    let timer_rows = sqlx::query(
+    let timer_rows = sqlx::query(&format!(
         "SELECT t.id, t.time_hhmm, t.relay_on, d.ip
          FROM SwitchTimers t
          JOIN Devices d ON t.device_id = d.id
-         WHERE d.type = 'mystrom_switch'
+         WHERE d.type IN {}
          ORDER BY d.ip, t.time_hhmm",
-    )
+        crate::devices::SWITCH_TYPES_SQL
+    ))
     .fetch_all(pool)
     .await?;
 

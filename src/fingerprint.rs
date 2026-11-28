@@ -64,7 +64,7 @@ use tokio::time::{Instant, timeout};
 // device's open_ports so the UI shows them even though we talk to the router
 // over the REST API on port 80 rather than the binary API protocol.
 const PROBE_PORTS: &[u16] = &[
-    22, 23, 80, 443, 554, 1883, 7547, 8080, 8291, 8443, 8728, 8883,
+    22, 23, 80, 443, 554, 1883, 6668, 7547, 8080, 8291, 8443, 8728, 8883,
 ];
 const HTTP_PORTS: &[u16] = &[80, 8080];
 const TCP_TIMEOUT: Duration = Duration::from_millis(500);

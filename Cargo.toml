@@ -48,6 +48,11 @@ webpki-roots = "1"
 # Already in the tree as tokio-rustls's crypto provider; named directly for
 # SHA-256, which is how a router's certificate is pinned. See src/devices/tls.rs.
 ring = "0.17"
+# Tuya's local protocol (src/devices/tuya_switch.rs): AES-128 in ECB mode with a
+# per-device key, and a CRC32 on every frame. `ring` offers neither — it has no
+# unauthenticated block modes by design — so the block cipher comes from here.
+aes = "0.8"
+crc32fast = "1"
 
 [dev-dependencies]
 # Real directories for the tests that exercise file creation and permissions,

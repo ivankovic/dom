@@ -356,9 +356,9 @@ pub async fn poll_loop(pool: SqlitePool, device: DeviceRecord, state: SharedStat
                 app.switch_readings.insert(
                     device.ip,
                     SwitchReading {
-                        power_w: curr.power,
+                        power_w: Some(curr.power),
                         relay_on: curr.relay,
-                        temperature_c: curr.temperature,
+                        temperature_c: Some(curr.temperature),
                         updated_at: poll_time,
                     },
                 );
