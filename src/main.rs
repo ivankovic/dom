@@ -1420,12 +1420,20 @@ async fn timer_job(state: SharedState, pool: SqlitePool) {
 /// 07:00:30 to 07:01:00, which is exactly what a thirty-second tick produces —
 /// measure as zero minutes and the window comes back empty. The 07:01 firing
 /// would then be missed by the very mechanism meant to stop it being missed.
+///
+/// "To the minute" includes the fraction of a second. Truncating only the
+/// seconds left it in, and `Local::now()` on a tick is never a whole second: it
+/// is a few milliseconds either side of the last one. Whenever the later tick's
+/// fraction came out smaller, 23:58:41.6 → 23:59:11.2 measured 59.6 s, zero
+/// minutes, and the 23:59 timer did not fire — about half of all minutes, which
+/// is how both Christmas-light switches stayed on through 2026-11-28/29.
 fn elapsed_window(
     from: chrono::DateTime<chrono::Local>,
     to: chrono::DateTime<chrono::Local>,
 ) -> Vec<String> {
-    let truncate =
-        |t: chrono::DateTime<chrono::Local>| t - chrono::Duration::seconds(i64::from(t.second()));
+    let truncate = |t: chrono::DateTime<chrono::Local>| {
+        t.with_nanosecond(0).unwrap_or(t) - chrono::Duration::seconds(i64::from(t.second()))
+    };
     let (from, to) = (truncate(from), truncate(to));
 
     let minutes = (to - from).num_minutes();
@@ -3679,6 +3687,25 @@ mod tests {
         );
         // ...and two ticks inside one minute still fire nothing.
         assert!(elapsed_window(at_sec("07:00", 0), at_sec("07:00", 30)).is_empty());
+    }
+
+    #[test]
+    fn sub_second_jitter_between_ticks_does_not_empty_the_window() {
+        // What `Local::now()` actually returns on a tick: never a whole second,
+        // and a few milliseconds earlier or later each time. Truncating only the
+        // seconds left the fraction in, so 23:58:41.6 → 23:59:11.2 measured as
+        // 59.6 s, `num_minutes()` was 0, and the 23:59 timer did not fire — on
+        // the night of 2026-11-28, both Christmas-light switches stayed on.
+        let ms = chrono::Duration::milliseconds;
+        assert_eq!(
+            elapsed_window(at_sec("23:58", 41) + ms(600), at_sec("23:59", 11) + ms(200)),
+            vec!["23:59"]
+        );
+        // Jitter the other way must not fire the same minute twice.
+        assert!(
+            elapsed_window(at_sec("23:59", 11) + ms(200), at_sec("23:59", 41) + ms(900))
+                .is_empty()
+        );
     }
 
     #[test]
